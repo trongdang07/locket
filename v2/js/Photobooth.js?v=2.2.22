@@ -1,172 +1,177 @@
-/* ChunnSuite native caption bridge. Does not store photos, tokens or captions. */
-(function(){
- var finished=false,timer,parsedBody;
- var protocol=(// Shared, dependency-free protocol used by Worker and injected Shadowrocket bridge.
-// Known local shapes are rendered immediately; other native schemas go to the Worker.
-function createCaptionProtocol() {
- function fail(code){var e=new Error(code);e.code=code;throw e;}
- function mode(text){
-  if(typeof text!=='string'||text.length>16000)return null;
-  var news=/(?:breaking[ _-]*news|news[ _-]*headline|tin nóng|news[ _-]*ticker|^headline$)/i.test(text);
-  var quote=/(?:^caption:quote$|^quote$|(?:^|[_ -])quotes?(?:[_ -]|$)|quotation|trích dẫn)/i.test(text);
-  return news===quote?null:news?'breaking_news':'quote';
- }
- function readFormat(d){
-  var f=d.response_format||d.responseFormat;
-  if(!f||typeof f!=='object'||Array.isArray(f))return null;
-  var nested=f.json_schema&&typeof f.json_schema==='object'?f.json_schema:f;
-  var schema=nested.schema;
-  if(!schema)return null;
-  if(typeof schema!=='object'||Array.isArray(schema)||JSON.stringify(schema).length>12000)fail('CAPTION_FORMAT_UNSUPPORTED');
-  // Callable requests encode Swift Int64 constraints as typed protobuf objects.
-  // Decode only documented wrappers in numeric schema keywords; keep input intact.
-  schema=JSON.parse(JSON.stringify(schema));
-  var nodes=0;
-  function decode(s,depth){
-   if(++nodes>256||depth>10)fail('CAPTION_FORMAT_UNSUPPORTED');
-   if(!s||typeof s!=='object'||Array.isArray(s))return;
-   ['minLength','maxLength','minItems','maxItems','minProperties','maxProperties','minimum','maximum','exclusiveMinimum','exclusiveMaximum','multipleOf'].forEach(function(k){
-    var v=s[k];if(!v||typeof v!=='object')return;
-    if(Array.isArray(v)||Object.keys(v).length!==2||!Object.prototype.hasOwnProperty.call(v,'value')||
-       (v['@type']!=='type.googleapis.com/google.protobuf.Int64Value'&&v['@type']!=='type.googleapis.com/google.protobuf.UInt64Value')||
-       typeof v.value!=='string'||!/^[-]?[0-9]{1,16}$/.test(v.value)||!Number.isSafeInteger(Number(v.value))||
-       (v['@type'].indexOf('UInt64Value')>=0&&Number(v.value)<0))fail('CAPTION_FORMAT_UNSUPPORTED');
-    s[k]=Number(v.value);
-   });
-   ['properties','$defs','definitions','patternProperties','dependentSchemas'].forEach(function(k){if(s[k]&&typeof s[k]==='object')Object.keys(s[k]).forEach(function(name){decode(s[k][name],depth+1);});});
-   ['items','additionalProperties','contains','not','if','then','else'].forEach(function(k){if(s[k]&&typeof s[k]==='object'){if(Array.isArray(s[k]))s[k].forEach(function(x){decode(x,depth+1);});else decode(s[k],depth+1);}});
-   ['allOf','oneOf','anyOf','prefixItems'].forEach(function(k){if(Array.isArray(s[k]))s[k].forEach(function(x){decode(x,depth+1);});});
+/***********************************************
+> Chunn • Locket Photobooth & AI Engine Client (Shadowrocket)
+> Request/response phases share only the matching request's result and retry identity.
+***********************************************/
+var CHUNN_BASE_URL = "https://chunn-suite.hoortoo-nvt.workers.dev";
+var CHUNN_AI_ENABLED = ("true" === "true");
+var PB_STORE_PREFIX = "chunn_pb_v5_";
+
+// Synchronous SHA-256: Shadowrocket does not guarantee WebCrypto availability.
+function pbSha256(value) {
+  var bytes = unescape(encodeURIComponent(value));
+  var words = [], bitLength = bytes.length * 8;
+  for (var i = 0; i < bytes.length; i++) words[i >> 2] = (words[i >> 2] || 0) | bytes.charCodeAt(i) << (24 - i % 4 * 8);
+  words[bitLength >> 5] = (words[bitLength >> 5] || 0) | 0x80 << (24 - bitLength % 32);
+  words[((bitLength + 64 >> 9) << 4) + 15] = bitLength;
+  var h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  var k = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  function r(x,n) { return x >>> n | x << (32-n); }
+  for (var offset = 0; offset < words.length; offset += 16) {
+    var w = [], a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+    for (var j=0;j<64;j++) {
+      if (j<16) w[j]=words[offset+j] | 0;
+      else { var x=w[j-15], y=w[j-2]; w[j]=((r(x,7)^r(x,18)^x>>>3)+w[j-16]+(r(y,17)^r(y,19)^y>>>10)+w[j-7]) | 0; }
+      var t1=(hh+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+k[j]+w[j]) | 0;
+      var t2=((r(a,2)^r(a,13)^r(a,22))+((a&b)^(a&c)^(b&c))) | 0;
+      hh=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;
+    }
+    h=[(h[0]+a)|0,(h[1]+b)|0,(h[2]+c)|0,(h[3]+d)|0,(h[4]+e)|0,(h[5]+f)|0,(h[6]+g)|0,(h[7]+hh)|0];
   }
-  decode(schema,0);
-  return {name:typeof nested.name==='string'?nested.name:'',schema:schema};
- }
- function fieldKind(key){
-  if(key==='category')return 'category';
-  if(/^(author|author_name|attribution|source)$/i.test(key))return 'author';
-  if(/^(quote|quote_text|quotation|caption|caption_text|text|headline|news_headline|title|message|content)$/i.test(key))return 'text';
-  if(/^(quotes|captions|headlines)$/i.test(key))return 'list';
-  return null;
- }
- function validate(s,key,depth){
-  if(!s||typeof s!=='object'||depth>3)fail('CAPTION_FORMAT_UNSUPPORTED');
-  var allowed=s.type==='string'?['type','description','title','minLength','maxLength','enum']:s.type==='array'?['type','description','title','items','minItems','maxItems']:['type','description','title','properties','required','additionalProperties'];
-  if(Object.keys(s).some(function(k){return allowed.indexOf(k)<0;}))fail('CAPTION_FORMAT_UNSUPPORTED');
-  if(s.type==='string'){
-   if(fieldKind(key)==='category'){
-    if(!Array.isArray(s.enum)||!s.enum.length||s.enum.length>10||s.enum.some(function(v){return typeof v!=='string'||!v.length||v.length>64;}))fail('CAPTION_FORMAT_UNSUPPORTED');
-   }else if(s.enum!==undefined)fail('CAPTION_FORMAT_UNSUPPORTED');
-   var min=s.minLength===undefined?0:s.minLength,max=s.maxLength===undefined?240:s.maxLength;
-   if(fieldKind(key)==='category'&&s.enum.some(function(v){return v.length<min||v.length>max;}))fail('CAPTION_FORMAT_UNSUPPORTED');
-   if(!fieldKind(key)||!Number.isSafeInteger(min)||!Number.isSafeInteger(max)||min<0||min>10||max<1||max<min)fail('CAPTION_FORMAT_UNSUPPORTED');return;
-  }
-  if(s.type==='array'){
-   var amin=s.minItems===undefined?0:s.minItems,amax=s.maxItems===undefined?3:s.maxItems;
-   if(fieldKind(key)!=='list'||!Number.isSafeInteger(amin)||!Number.isSafeInteger(amax)||amin<0||amin>5||amax<1||amax<amin||amax>5)fail('CAPTION_FORMAT_UNSUPPORTED');validate(s.items,key==='quotes'?'quote':key==='headlines'?'headline':'caption',depth+1);return;
-  }
-  if(s.type!=='object'||!s.properties||typeof s.properties!=='object'||Array.isArray(s.properties))fail('CAPTION_FORMAT_UNSUPPORTED');
-  var keys=Object.keys(s.properties),required=Array.isArray(s.required)?s.required:[];
-  if(!keys.length||keys.length>6||required.some(function(k){return keys.indexOf(k)<0;}))fail('CAPTION_FORMAT_UNSUPPORTED');
-  keys.forEach(function(k){if(!fieldKind(k))fail('CAPTION_FORMAT_UNSUPPORTED');validate(s.properties[k],k,depth+1);});
- }
- function resolve(d){
-  var candidates=[d.caption_type,d.captionType,d.type,d.caption_id,d.captionId,d.overlay_id,d.overlayId,d.caption&&d.caption.type,d.overlay&&d.overlay.type,d.overlay&&d.overlay.caption&&d.overlay.caption.type];
-  var explicit=[];candidates.forEach(function(v){if(typeof v!=='string')return;v=v.replace(/^caption:/,'');if((v==='quote'||v==='breaking_news')&&explicit.indexOf(v)<0)explicit.push(v);});
-  if(explicit.length>1)fail('CAPTION_TYPE_REQUIRED');
-  var format=readFormat(d),type=explicit[0]||null;
-  if(!type&&format){
-   type=mode(format.name);
-   if(!type){var props=format.schema.properties||{};var hasQuote=Object.keys(props).some(function(k){return /^(quote|quote_text|quotation|quotes)$/.test(k);});var hasNews=Object.keys(props).some(function(k){return /^(headline|news_headline|headlines)$/.test(k);});if(hasQuote!==hasNews)type=hasQuote?'quote':'breaking_news';}
-  }
-  if(!type)type=mode(d.prompt);
-  var nativePrompt=typeof d.prompt==='string'&&d.prompt.trim()&&d.prompt.length<=8000?d.prompt:null;
-  var native=false;
-  if(format){
-   try{validate(format.schema,'caption',0);formatCaption(new Array(241).join(String.fromCharCode(92)),format);}
-   catch(e){if(!nativePrompt)throw e;native=true;}
-  }
-  if(!type){if(format&&nativePrompt){type='native';native=true;}else fail('CAPTION_TYPE_REQUIRED');}
-  return {type:type,format:format,native:native,prompt:native?nativePrompt:null};
- }
- function formatCaption(text,format,nextQuote){
-  if(!format)return text;
-  var textLimit=240;
-  function count(s){if(s.type==='array'){if(s.minItems>3)textLimit=100;count(s.items);}else if(s.properties)Object.keys(s.properties).forEach(function(k){count(s.properties[k]);});}
-  count(format.schema);
-  function render(s,key,depth,ordinal){
-   if(s.type==='string'){
-    var value=fieldKind(key)==='author'?'ChunnSuite':fieldKind(key)==='category'?s.enum[(ordinal||0)%s.enum.length]:text;
-    var max=Number.isSafeInteger(s.maxLength)?Math.max(1,Math.min(textLimit,s.maxLength)):textLimit;
-    value=value.slice(0,max);if(value.length<Number(s.minLength||0))fail('CAPTION_FORMAT_UNSUPPORTED');return value;
-   }
-   if(s.type==='array'){
-    var count=Math.min(5,Number.isSafeInteger(s.maxItems)?Math.max(1,s.maxItems):3),items=[];
-    for(var i=0;i<count;i++){if(i&&nextQuote)text=nextQuote();items.push(render(s.items,key==='quotes'?'quote':key==='headlines'?'headline':'caption',depth+1,i));}return items;
-   }
-   var out={};Object.keys(s.properties).forEach(function(k){out[k]=render(s.properties[k],k,depth+1,ordinal);});return out;
-  }
-  var value=JSON.stringify(render(format.schema,'caption',0));if(value.length>2048)fail('CAPTION_FORMAT_UNSUPPORTED');return value;
- }
- return {resolve:resolve,formatCaption:formatCaption};
+  return h.map(function(n){return ('00000000'+(n>>>0).toString(16)).slice(-8);}).join('');
 }
-)(),quotes=["Chậm một chút cũng được, miễn là bạn vẫn đang bước tiếp.","Một ngày bình thường cũng có những điều đáng nhớ.","Bạn không cần rực rỡ mỗi ngày để xứng đáng được yêu thương.","Giữ lại những khoảnh khắc nhỏ, vì chúng làm nên cuộc sống.","Có những ngày, bình yên chính là thành tựu lớn nhất.","Đừng quên dành một chút dịu dàng cho chính mình.","Chúng ta lớn lên từ những điều rất đỗi bình thường.","Hôm nay chưa trọn vẹn, ngày mai vẫn còn một cơ hội.","Điều đáng quý đôi khi chỉ là có người cùng mình đi qua một ngày.","Hạnh phúc có thể bắt đầu từ một điều nhỏ ngay trước mắt."];
- function requestShape(){
-  var fields=[];
-  function visit(value,path,depth){
-   if(fields.length>=12)return;
-   if(value&&typeof value==='object'&&!Array.isArray(value)&&depth<6){
-    Object.keys(value).sort().forEach(function(key){
-     if(fields.length>=12||!/^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(key)||/auth|token|cookie|secret|password|email|phone|uid|user.?id|^analytics$/i.test(key))return;
-     visit(value[key],path?path+'.'+key:key,depth+1);
+
+(function () {
+  var finished = false, watchdog = null;
+  function finish(value) { if (finished) return; finished = true; if (watchdog) clearTimeout(watchdog); $done(value); }
+  var baseUrl = CHUNN_BASE_URL.replace(/\/+$/, "");
+  if (!baseUrl || baseUrl.indexOf("__CHUNN_") === 0 || typeof $request === "undefined" || !$request) return finish({});
+  function read(key) { try { return $persistentStore.read(key) || ""; } catch(e) { return ""; } }
+  function write(key, value) { try { return $persistentStore.write(String(value), key); } catch(e) { return false; } }
+  function json(key) { try { return JSON.parse(read(key)); } catch(e) { return null; } }
+  var now = Date.now(), ttl = 90000, captureTtl = 600000;
+  // Bounded index: expired and oldest request bodies are removed on each invocation.
+  var indexKey = PB_STORE_PREFIX + 'index';
+  function remember(key, lifetime) {
+    var entries = json(indexKey); if (!Array.isArray(entries)) entries = [];
+    entries = entries.filter(function(entry) {
+      if (!entry || typeof entry.key !== 'string' || entry.key.indexOf(PB_STORE_PREFIX) !== 0) return false;
+      if (entry.key === key) return false;
+      if (entry.until <= now) { write(entry.key, ''); return false; }
+      return true;
     });
-   }else fields.push(path+':'+(value===null?'null':Array.isArray(value)?'array':typeof value));
+    entries.push({key:key, until:now+lifetime});
+    while(entries.length > 96) write(entries.shift().key, '');
+    write(indexKey, JSON.stringify(entries));
   }
-  visit(parsedBody,'',0);return fields.join(', ').slice(0,450);
- }
- function done(value){if(finished)return;finished=true;if(timer)clearTimeout(timer);$done(value);}
- function respond(status,body){done({response:{status:status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'},body:JSON.stringify(body)}});}
- function error(status,message,code){
-  if(finished)return;
-  var known=['CAPTION_TYPE_REQUIRED','CAPTION_FORMAT_UNSUPPORTED','CAPTION_DISABLED','CAPTION_PROVIDER_SETUP','CAPTION_PROVIDER_LIMIT','CAPTION_PENDING','CAPTION_EXPIRED','CAPTION_ACCESS_REQUIRED','CAPTION_DAILY_LIMIT','CAPTION_GLOBAL_LIMIT','CAPTION_TIMEOUT','CAPTION_UNAVAILABLE','CAPTION_NETWORK'];
-  var safeCode=known.indexOf(code)>=0?code:'CAPTION_BACKEND_ERROR';
-  try{if(typeof console!=='undefined')console.log('[ChunnCaption 2.2.33] HTTP '+status+' '+safeCode);}catch(e){}
-  try{if(typeof $notification!=='undefined'&&typeof $notification.post==='function')$notification.post('ChunnSuite · Caption chưa chạy','HTTP '+status+' · '+safeCode,(safeCode==='CAPTION_TYPE_REQUIRED'||safeCode==='CAPTION_FORMAT_UNSUPPORTED')?'Schema: '+requestShape()+' · Chỉ tên trường/kiểu dữ liệu, không có nội dung ảnh hay token.':'Gửi lại mã lỗi này để kiểm tra. Không cần gửi token hay ảnh.');}catch(e){}
-  respond(status,{error:{status:'CAPTION_BACKEND_ERROR',message:message},code:safeCode});
- }
- try{
-  if(typeof $request==='undefined'||!/^https:\/\/(?:api\.locketcamera\.com|us-central1-locket-4252a\.cloudfunctions\.net)\/(?:[^?#]*\/)?generateCaption(?:\?|$)/i.test($request.url||''))return done({});
-  if(String($request.method||'POST').toUpperCase()!=='POST')return done({});
-  try{if(typeof console!=='undefined')console.log('[ChunnCaption 2.2.33] request matched');}catch(e){}
-  var base="https://chunn-suite.hoortoo-nvt.workers.dev";if(base.indexOf('__CHUNN_')===0)return error(503,'Caption chưa được cấu hình');
-  var body=$request.body;if(typeof body!=='string'||body.length>2900000)return error(413,'Ảnh caption quá lớn');
-  try{parsedBody=JSON.parse(body);}catch(e){return error(400,'Caption request không hợp lệ');}
-  if(protocol&&typeof protocol.resolve==='function'){
-   var d=parsedBody&&parsedBody.data&&typeof parsedBody.data==='object'?parsedBody.data:parsedBody,selection;
-   try{selection=protocol.resolve(d||{});}catch(e){return error(400,'Caption chưa đúng định dạng',e.code);}
-   if(selection.type==='quote'&&!selection.native&&Array.isArray(quotes)&&quotes.length){
-    var index=0,key='chunn_caption_quote_index_v1';
-    try{if(typeof $persistentStore!=='undefined')index=Number($persistentStore.read(key)||0)||0;}catch(e){}
-    function nextQuote(){var text=quotes[(index++>>>0)%quotes.length];return text;}
-    var text=nextQuote(),caption;
-    try{caption=protocol.formatCaption(text,selection.format,nextQuote);}catch(e){return error(400,'Định dạng trích dẫn chưa được hỗ trợ',e.code);}
-    try{if(typeof $persistentStore!=='undefined')$persistentStore.write(String(index),key);}catch(e){}
-    return respond(200,{result:{caption:caption},chunn_caption:{kind:'quote',source:'local_quote_pool',ai:false}});
-   }
+  // Remove the unscoped mailbox from old installations; never consume its contents.
+  write('chunn_pb_last_v3', '');
+  var rawBody = (typeof $request.body === 'string') ? $request.body : '';
+  var responsePhase = typeof $response !== 'undefined' && $response;
+  var latestRefKey = PB_STORE_PREFIX + 'latest';
+  function output(body) { return {status:200,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'},body:body}; }
+  if (responsePhase && !rawBody) {
+    var latestKey = read(latestRefKey);
+    var latestPending = latestKey ? json(latestKey) : null;
+    if (latestPending && latestPending.body && !latestPending.consumed && now - latestPending.ts < ttl && now >= latestPending.ts) {
+      latestPending.consumed = true;
+      write(latestKey, JSON.stringify(latestPending));
+      write(latestRefKey, '');
+      return finish(output(latestPending.body));
+    }
+    return finish({});
   }
-  var headers={'Content-Type' :'application/json','Accept':'application/json'},native=$request.headers||{};
-  Object.keys(native).forEach(function(k){if(k.toLowerCase()==='authorization')headers.Authorization=String(native[k]);});
-  if(typeof $httpClient==='undefined')return error(503,'HTTP client không khả dụng');
-  timer=setTimeout(function(){error(504,'Caption xử lý quá thời gian; hãy thử lại.','CAPTION_TIMEOUT');},30000);
-  $httpClient.post({url:base.replace(/\/+$/,'')+'/generateCaption',method:'POST',headers:headers,body:body,timeout:28},function(err,res,raw){
-   if(finished)return;
-   if(err||!res)return error(502,'Không kết nối được server caption','CAPTION_NETWORK');
-   var status=Number(res.status||res.statusCode||0),data;
-   try{data=JSON.parse(raw);}catch(e){return error(502,'Server caption trả dữ liệu không hợp lệ');}
-   if(status!==200)return error(status>=400&&status<600?status:502,String(data.error&&data.error.message||data.error||'Caption tạm không khả dụng').slice(0,200),data.code);
-   if(!data.result||typeof data.result.caption!=='string'||!data.result.caption.trim()||data.result.caption.length>2048)return error(502,'Server chưa trả caption');
-   // Request-phase early responses must be wrapped; a top-level body rewrites
-   // the outgoing request instead of delivering the generated caption.
-   try{if(typeof console!=='undefined')console.log('[ChunnCaption 2.2.33] HTTP 200');}catch(e){}
-   respond(200,data);
-  });
- }catch(e){error(502,'Không xử lý được caption');}
+  if (!rawBody) return finish({});
+  var parsed; try { parsed = JSON.parse(rawBody); } catch(e) { return finish({}); }
+  var data = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+  var filterId = String(data && (data.filter_id || data.filterId || data.uid || data.id || data.prompt) || '').trim();
+  var prompt = String(data && data.prompt || '').trim();
+  if (!/^(pb_|cmt_|trend_|frame_|khung_)/i.test(filterId) && !CHUNN_AI_ENABLED) return finish({});
+  var headers = $request.headers || {}, auth = '';
+  Object.keys(headers).some(function(key) { if (key.toLowerCase() === 'authorization') { auth = String(headers[key]); return true; } return false; });
+  var isFreeFrame = /^(pb_|cmt_|trend_|frame_|khung_)/i.test(filterId);
+  function notifyOnce(category, title, body, lifetime) {
+    try {
+      if (typeof $notification === 'undefined' || typeof $notification.post !== 'function') return;
+      var noticeKey = PB_STORE_PREFIX + 'notice_' + pbSha256(auth + ':' + category);
+      var last=Number(read(noticeKey)||0);
+      if (last && now>=last && now-last<lifetime) return;
+      $notification.post(title,'',body,{url:baseUrl+'/#vip'});
+      write(noticeKey,String(now));remember(noticeKey,lifetime);
+    } catch(e){}
+  }
+  function aiNotice(details, status, networkError) {
+    if (isFreeFrame) return;
+    var code=details && details.code || (status===504 || networkError ? 'AI_TIMEOUT' : 'AI_UNAVAILABLE');
+    var title='AI tạm thời không khả dụng', message='Server AI tạm lỗi. Vui lòng thử lại sau.';
+    if(code==='AI_CREDITS_REQUIRED'){
+      title='Tài khoản chưa có hoặc đã hết lượt AI';
+      message='Mở web, nhập username hoặc link kết bạn Locket để tra cứu và nạp lượt AI.';
+    } else if(code==='AI_IDOL_DAILY_LIMIT'){
+      title='Bạn đã hết lượt Idol hôm nay';message='Đã chạm giới hạn Idol'+(details.limit?' ('+details.limit+' lượt)':'')+'. Các mẫu AI khác vẫn dùng nếu còn lượt. Reset 00:00 giờ Việt Nam.';
+    } else if(code==='AI_USER_DAILY_LIMIT'){
+      title='Bạn đã hết lượt AI hôm nay';message='Đã chạm giới hạn AI'+(details.limit?' ('+details.limit+' lượt)':'')+'. Reset 00:00 giờ Việt Nam.';
+    } else if(code==='AI_PROVIDER_QUOTA'){
+      title='Server AI tạm hết hạn mức ngày';message='Nhà cung cấp AI báo hết quota. Vui lòng thử lại sau khi hạn mức được cấp lại.';
+    } else if(code==='AI_TIMEOUT'){
+      title='AI xử lý quá thời gian';message='Ảnh có thể vẫn đang được xử lý. Vui lòng đợi rồi thử lại; không cần nạp thêm lượt vì lỗi này.';
+    } else if(status===401 || status===403){
+      title='Cần đăng nhập lại Locket';message='Không xác thực được tài khoản. Mở lại Locket rồi thử lại.';
+    } else if(status===409 || status===429){
+      title='AI đang xử lý hoặc tạm bận';message='Vui lòng đợi một lát rồi thử lại.';
+    }
+    notifyOnce(code+':'+(details && details.resetAt || ''),title,message+'\nPhotobooth và Gacha vẫn chụp miễn phí.',60000);
+  }
+  var accountFilter = pbSha256(JSON.stringify([auth,filterId]));
+  var fingerprint = pbSha256(JSON.stringify([auth,filterId,rawBody]));
+  var key = PB_STORE_PREFIX + 'request_' + fingerprint;
+  var captureKey = PB_STORE_PREFIX + 'capture_' + accountFilter;
+  var pending = json(key);
+  if (!pending || pending.fingerprint !== fingerprint || pending.accountFilter !== accountFilter || now-pending.ts >= ttl || now < pending.ts) pending = null;
+  // A consumed response permits a new intentional shot even with identical photo bytes.
+  if (!responsePhase && pending && pending.consumed) pending = null;
+  function newId(label) { return pbSha256(JSON.stringify([label,accountFilter,Date.now(),Math.random(),Math.random()])); }
+  if (!pending) {
+    var capture = json(captureKey);
+    if (!capture || now-capture.ts >= captureTtl || now<capture.ts || !capture.id || capture.complete) {
+      var count = /^pb_khung([234])_/i.exec(filterId);
+      capture = {id:newId('capture'),next:1,total:count?Number(count[1]):1,complete:false,ts:now};
+      write(captureKey,JSON.stringify(capture)); remember(captureKey,captureTtl);
+    }
+    pending = {ts:now,fingerprint:fingerprint,accountFilter:accountFilter,requestId:'v1_'+Date.now()+'_'+newId('request'),captureId:capture.id,shotIndex:capture.next};
+    if (write(key,JSON.stringify(pending)) === false) return finish({});
+    remember(key,ttl);
+  }
+  if (responsePhase && pending.body) {
+    pending.consumed = true; write(key,JSON.stringify(pending));
+    if (read(latestRefKey) === key) write(latestRefKey, '');
+    return finish(output(pending.body));
+  }
+  if (typeof $httpClient === 'undefined' || typeof $httpClient.post !== 'function') return finish({});
+  var outHeaders = {'Content-Type':'application/json; charset=utf-8','X-Chunn-Request-Id':pending.requestId,'X-Chunn-Capture-Id':pending.captureId,'X-Chunn-Shot-Index':String(pending.shotIndex)};
+  if (auth) outHeaders.Authorization=auth;
+  if (filterId) outHeaders['X-Chunn-Filter-Id']=filterId;
+  if (prompt) outHeaders['X-Chunn-Prompt']=prompt.slice(0,200);
+  watchdog=setTimeout(function(){aiNotice(null,504,true);finish({});},50000);
+  try {
+    $httpClient.post({url:baseUrl+'/generateFilteredImage',headers:outHeaders,body:rawBody,timeout:45},function(error,response,result) {
+      if (finished) return;
+      var status=response?Number(response.status||response.statusCode||0):0;
+      if (error || status!==200 || !result) {var failure=null;try{failure=JSON.parse(result);}catch(e){} aiNotice(failure,status,error);return finish({});}
+      var body=typeof result==='string'?result:JSON.stringify(result), resultObj;
+      try {resultObj=JSON.parse(body);} catch(e) {aiNotice(null,502,false);return finish({});}
+      if (!resultObj || typeof resultObj!=='object' || Array.isArray(resultObj)) {aiNotice(null,502,false);return finish({});}
+      if(resultObj.result && Number(resultObj.result.status)!==200 && resultObj.result.status!==undefined){aiNotice(resultObj.result.chunn_error||null,status,false);return finish(responsePhase?output(body):{});}
+      // A later invocation for this fingerprint must not be overwritten by an old callback.
+      var current=json(key);
+      if (!current || current.requestId!==pending.requestId) return finish({});
+      var state=json(captureKey);
+      // The backend uses Locket's result envelope and chunn_total_shots field.
+      var metadata=resultObj.result && typeof resultObj.result==='object' && !Array.isArray(resultObj.result) ? resultObj.result : resultObj;
+      var totalShots=metadata.chunn_total_shots===undefined ? metadata.total_shots : metadata.chunn_total_shots;
+      if (metadata.chunn_capture_id===pending.captureId && Number(metadata.chunn_shot_index)===pending.shotIndex &&
+          typeof metadata.chunn_capture_complete==='boolean' && Number.isInteger(totalShots) && totalShots>=1 && totalShots<=4 &&
+          state && state.id===pending.captureId && state.next===pending.shotIndex) {
+        state.total=totalShots;
+        state.complete=metadata.chunn_capture_complete;
+        state.next=pending.shotIndex+1; state.ts=Date.now();
+        write(captureKey,JSON.stringify(state)); remember(captureKey,captureTtl);
+      }
+      // Keep aliases and signed query strings intact, changing only the known result prefix.
+      body=body.split(baseUrl+'/pb-result/').join('https://api.locketcamera.com/media/pb-result/');
+      pending.body=body;pending.consumed=!!responsePhase;
+      write(key,JSON.stringify(pending));remember(key,ttl);
+      if (!responsePhase) write(latestRefKey, key);
+      finish(responsePhase?output(body):{});
+    });
+  } catch(e) { aiNotice(null,0,true);finish({}); }
 })();
